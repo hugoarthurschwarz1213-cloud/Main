@@ -1,0 +1,567 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Wassermelonen Spiel</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+
+        body {
+            background: radial-gradient(ellipse at top, #1e1b4b 0%, #0f0f1e 60%);
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            min-height: 100vh;
+            font-family: 'Arial', sans-serif;
+            user-select: none;
+            touch-action: none;
+            overflow: hidden;
+        }
+
+        #gameContainer {
+            position: relative;
+        }
+
+        #gameCanvas {
+            display: block;
+            cursor: crosshair;
+            width: min(460px, 100vw);
+            height: auto;
+        }
+
+        #overlay {
+            display: none;
+            position: absolute;
+            inset: 0;
+            background: rgba(5, 3, 20, 0.82);
+            backdrop-filter: blur(4px);
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            color: #fff;
+            text-align: center;
+            gap: 12px;
+        }
+
+        #overlay.show { display: flex; }
+
+        #overlay h1 {
+            font-size: 3em;
+            font-weight: 900;
+            letter-spacing: 2px;
+            text-shadow: 0 0 30px rgba(239, 68, 68, 0.9);
+            color: #fca5a5;
+        }
+
+        #overlay .score-label { font-size: 1.1em; color: #94a3b8; margin-top: 6px; }
+        #overlay .score-value { font-size: 2.4em; font-weight: 800; color: #fbbf24; }
+
+        #restartBtn {
+            margin-top: 18px;
+            padding: 14px 52px;
+            font-size: 1.15em;
+            font-weight: 700;
+            background: linear-gradient(135deg, #16a34a, #22c55e);
+            color: #fff;
+            border: none;
+            border-radius: 40px;
+            cursor: pointer;
+            box-shadow: 0 4px 20px rgba(34, 197, 94, 0.45);
+            transition: transform 0.1s, box-shadow 0.15s;
+            letter-spacing: 1px;
+        }
+
+        #restartBtn:hover  { transform: scale(1.07); box-shadow: 0 6px 28px rgba(34,197,94,0.6); }
+        #restartBtn:active { transform: scale(0.95); }
+
+        #hint {
+            font-size: 0.75em;
+            color: #475569;
+            margin-top: 4px;
+        }
+    </style>
+</head>
+<body>
+
+<div id="gameContainer">
+    <canvas id="gameCanvas"></canvas>
+    <div id="overlay">
+        <h1>Game Over!</h1>
+        <div class="score-label">Deine Punkte</div>
+        <div class="score-value" id="finalScore">0</div>
+        <button id="restartBtn" onclick="restartGame()">Nochmal spielen</button>
+        <div id="hint">Maus / Touch zum Bewegen · Klick / Leertaste zum Werfen</div>
+    </div>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/matter-js/0.19.0/matter.min.js"></script>
+<script>
+'use strict';
+
+// ─── Layout constants ────────────────────────────────────────────────────────
+const CW = 460, CH = 720;
+
+const BOX_L = 30;       // box interior left
+const BOX_T = 125;      // box interior top
+const BOX_W = 340;      // box interior width
+const BOX_H = 545;      // box interior height
+const WT    = 18;       // wall thickness
+
+const PREV_Y   = 72;    // y-position of the held (preview) fruit
+const DANGER_Y = BOX_T + 28; // game-over trigger line
+
+// ─── Fruit catalogue ─────────────────────────────────────────────────────────
+const FRUITS = [
+    { name:'Kirsche',      r: 14, color:'#991b1b', hi:'#fca5a5', emoji:'🍒', score:2   },
+    { name:'Erdbeere',     r: 22, color:'#b91c1c', hi:'#fda4af', emoji:'🍓', score:5   },
+    { name:'Traube',       r: 31, color:'#5b21b6', hi:'#c4b5fd', emoji:'🍇', score:9   },
+    { name:'Mandarine',    r: 40, color:'#c2410c', hi:'#fdba74', emoji:'🍊', score:14  },
+    { name:'Kaki',         r: 50, color:'#92400e', hi:'#fcd34d', emoji:'🫐', score:21  },
+    { name:'Apfel',        r: 60, color:'#7f1d1d', hi:'#f87171', emoji:'🍎', score:31  },
+    { name:'Birne',        r: 70, color:'#14532d', hi:'#86efac', emoji:'🍐', score:44  },
+    { name:'Pfirsich',     r: 81, color:'#7c2d12', hi:'#fed7aa', emoji:'🍑', score:60  },
+    { name:'Ananas',       r: 93, color:'#713f12', hi:'#fef08a', emoji:'🍍', score:79  },
+    { name:'Melone',       r:106, color:'#166534', hi:'#6ee7b7', emoji:'🍈', score:101 },
+    { name:'Wassermelone', r:120, color:'#15803d', hi:'#4ade80', emoji:'🍉', score:128 },
+];
+
+// Only the 5 smallest fruits can appear as the "drop" fruit
+const DROP_POOL = [0,0,0,0,1,1,1,2,2,3,3,4];
+
+// ─── Matter.js destructuring ──────────────────────────────────────────────────
+const { Engine, Runner, Bodies, Body, World, Events, Composite } = Matter;
+
+// ─── Game state ───────────────────────────────────────────────────────────────
+let engine, runner;
+let score   = 0;
+let best    = 0;
+let dead    = false;
+let curIdx  = null;
+let nxtIdx  = null;
+let held    = null;     // static body that follows the mouse
+let mouseX  = CW / 2;
+let canDrop = false;
+let effects = [];       // merge flash effects
+
+const canvas = document.getElementById('gameCanvas');
+canvas.width  = CW;
+canvas.height = CH;
+const ctx = canvas.getContext('2d');
+
+// ─── Initialisation ───────────────────────────────────────────────────────────
+function initGame() {
+    engine = Engine.create({ gravity: { y: 1.8 } });
+    runner = Runner.create();
+
+    const wo = { isStatic: true, friction: 0.65, restitution: 0.15, label: 'wall',
+                 collisionFilter: { category: 0x0002, mask: 0x0001 } };
+
+    // left wall, right wall, floor
+    World.add(engine.world, [
+        Bodies.rectangle(BOX_L - WT / 2,          BOX_T + BOX_H / 2,          WT,           BOX_H,          wo),
+        Bodies.rectangle(BOX_L + BOX_W + WT / 2,  BOX_T + BOX_H / 2,          WT,           BOX_H,          wo),
+        Bodies.rectangle(BOX_L + BOX_W / 2,        BOX_T + BOX_H + WT / 2,    BOX_W + WT*2, WT,             wo),
+    ]);
+
+    Events.on(engine, 'collisionStart', onCollision);
+    Runner.run(runner, engine);
+
+    curIdx = rndFruit();
+    nxtIdx = rndFruit();
+    spawnHeld();
+    canDrop = true;
+    requestAnimationFrame(loop);
+}
+
+function rndFruit() {
+    return DROP_POOL[Math.floor(Math.random() * DROP_POOL.length)];
+}
+
+// ─── Body factory ─────────────────────────────────────────────────────────────
+function makeFruit(idx, x, y, isStatic) {
+    const b = Bodies.circle(x, y, FRUITS[idx].r, {
+        restitution: 0.22,
+        friction:    0.6,
+        frictionAir: 0.01,
+        density:     0.004,
+        isStatic,
+        label:       'fruit',
+        collisionFilter: { category: 0x0001, mask: 0x0001 | 0x0002 },
+    });
+    b.fruitIdx = idx;
+    b.merging  = false;
+    b.dropped  = !isStatic;
+    return b;
+}
+
+// ─── Preview / held fruit ────────────────────────────────────────────────────
+function spawnHeld() {
+    if (held) World.remove(engine.world, held);
+    held = makeFruit(curIdx, clampX(mouseX, curIdx), PREV_Y, true);
+    World.add(engine.world, held);
+}
+
+function clampX(x, idx) {
+    const r = FRUITS[idx].r;
+    return Math.max(BOX_L + r, Math.min(BOX_L + BOX_W - r, x));
+}
+
+function moveHeld() {
+    if (!held || !canDrop || dead) return;
+    Body.setPosition(held, { x: clampX(mouseX, curIdx), y: PREV_Y });
+    Body.setVelocity(held, { x: 0, y: 0 });
+}
+
+// ─── Drop ─────────────────────────────────────────────────────────────────────
+function drop() {
+    if (!canDrop || dead || !held) return;
+    canDrop = false;
+
+    Body.setVelocity(held, { x: 0, y: 0 });
+    Body.setStatic(held, false);
+    held.dropped = true;
+    held = null;
+
+    setTimeout(() => {
+        if (dead) return;
+
+        // check if any fruit is above the danger line
+        for (const b of Composite.allBodies(engine.world)) {
+            if (b.label === 'fruit' && b.dropped && b.position.y < DANGER_Y) {
+                triggerGameOver();
+                return;
+            }
+        }
+
+        curIdx = nxtIdx;
+        nxtIdx = rndFruit();
+        spawnHeld();
+        canDrop = true;
+    }, 680);
+}
+
+// ─── Collision / merge ────────────────────────────────────────────────────────
+function onCollision(event) {
+    for (const { bodyA: a, bodyB: b } of event.pairs) {
+        if (a.label !== 'fruit' || b.label !== 'fruit') continue;
+        if (!a.dropped || !b.dropped)   continue;
+        if (a.fruitIdx !== b.fruitIdx)  continue;
+        if (a.merging  || b.merging)    continue;
+        if (a.fruitIdx >= FRUITS.length - 1) continue;
+
+        a.merging = b.merging = true;
+        const [ra, rb] = [a, b];
+        setTimeout(() => mergePair(ra, rb), 35);
+    }
+}
+
+function mergePair(a, b) {
+    const all = Composite.allBodies(engine.world);
+    if (!all.includes(a) || !all.includes(b)) return;
+
+    const mx = (a.position.x + b.position.x) / 2;
+    const my = (a.position.y + b.position.y) / 2;
+    const ni = a.fruitIdx + 1;
+
+    score += FRUITS[ni].score;
+    effects.push({ x: mx, y: my, r: FRUITS[ni].r * 1.6, alpha: 1.0 });
+
+    World.remove(engine.world, a);
+    World.remove(engine.world, b);
+
+    const nb = makeFruit(ni, mx, my, false);
+    nb.dropped = true;
+    World.add(engine.world, nb);
+}
+
+// ─── Game over / restart ──────────────────────────────────────────────────────
+function triggerGameOver() {
+    dead = true;
+    if (score > best) best = score;
+    document.getElementById('finalScore').textContent = score;
+    document.getElementById('overlay').classList.add('show');
+}
+
+function restartGame() {
+    document.getElementById('overlay').classList.remove('show');
+    score   = 0;
+    dead    = false;
+    canDrop = false;
+    held    = null;
+    effects = [];
+    mouseX  = CW / 2;
+
+    Events.off(engine, 'collisionStart', onCollision);
+    Runner.stop(runner);
+    World.clear(engine.world);
+    Engine.clear(engine);
+
+    initGame();
+}
+
+// ─── Render loop ──────────────────────────────────────────────────────────────
+function loop() {
+    draw();
+    if (!dead) requestAnimationFrame(loop);
+}
+
+function draw() {
+    ctx.clearRect(0, 0, CW, CH);
+
+    // ── Background ────────────────────────────────────────────────────────────
+    ctx.fillStyle = '#0f0f1e';
+    ctx.fillRect(0, 0, CW, CH);
+
+    // ── Top HUD ───────────────────────────────────────────────────────────────
+    // Score label
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#64748b';
+    ctx.font = 'bold 11px Arial';
+    ctx.letterSpacing = '2px';
+    ctx.fillText('PUNKTE', 20, 26);
+    ctx.letterSpacing = '0px';
+
+    // Score value
+    ctx.fillStyle = '#fbbf24';
+    ctx.font = 'bold 34px Arial';
+    ctx.fillText(score, 20, 64);
+
+    // Best
+    ctx.fillStyle = '#475569';
+    ctx.font = '13px Arial';
+    ctx.fillText('BEST: ' + best, 20, 85);
+
+    // Next label
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#64748b';
+    ctx.font = 'bold 11px Arial';
+    ctx.letterSpacing = '2px';
+    ctx.fillText('NÄCHSTE', CW - 56, 26);
+    ctx.letterSpacing = '0px';
+
+    // Next fruit preview
+    if (nxtIdx !== null) drawFruitAt(nxtIdx, CW - 56, 68, 0.7);
+
+    // ── Box interior ──────────────────────────────────────────────────────────
+    ctx.fillStyle = '#fef9ee';
+    ctx.fillRect(BOX_L, BOX_T, BOX_W, BOX_H);
+
+    // subtle grid lines inside box
+    ctx.strokeStyle = 'rgba(200,180,130,0.18)';
+    ctx.lineWidth = 1;
+    for (let gx = BOX_L + 40; gx < BOX_L + BOX_W; gx += 40) {
+        ctx.beginPath(); ctx.moveTo(gx, BOX_T); ctx.lineTo(gx, BOX_T + BOX_H); ctx.stroke();
+    }
+    for (let gy = BOX_T + 40; gy < BOX_T + BOX_H; gy += 40) {
+        ctx.beginPath(); ctx.moveTo(BOX_L, gy); ctx.lineTo(BOX_L + BOX_W, gy); ctx.stroke();
+    }
+
+    // ── Danger line ───────────────────────────────────────────────────────────
+    ctx.save();
+    ctx.strokeStyle = 'rgba(239,68,68,0.5)';
+    ctx.lineWidth   = 2;
+    ctx.setLineDash([8, 6]);
+    ctx.beginPath();
+    ctx.moveTo(BOX_L, DANGER_Y);
+    ctx.lineTo(BOX_L + BOX_W, DANGER_Y);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.restore();
+
+    // ── All fruit bodies ──────────────────────────────────────────────────────
+    for (const b of Composite.allBodies(engine.world)) {
+        if (b.label === 'fruit') drawFruitBody(b);
+    }
+
+    // ── Wooden box walls (drawn OVER fruits so they mask any edge-bleed) ──────
+    ctx.fillStyle = '#78350f';
+    // left wall
+    drawRoundRect(BOX_L - WT, BOX_T - 2, WT, BOX_H + WT + 2, [4, 0, 0, 4]);
+    // right wall
+    drawRoundRect(BOX_L + BOX_W, BOX_T - 2, WT, BOX_H + WT + 2, [0, 4, 4, 0]);
+    // floor
+    drawRoundRect(BOX_L - WT, BOX_T + BOX_H, BOX_W + WT * 2, WT, [0, 0, 6, 6]);
+
+    // wood grain highlight
+    ctx.fillStyle = 'rgba(255,200,100,0.08)';
+    ctx.fillRect(BOX_L - WT + 3, BOX_T, 3, BOX_H);
+    ctx.fillRect(BOX_L + BOX_W + WT - 6, BOX_T, 3, BOX_H);
+
+    // cover canvas area outside box walls
+    ctx.fillStyle = '#0f0f1e';
+    ctx.fillRect(0, BOX_T, BOX_L - WT, BOX_H + WT + 10);
+    ctx.fillRect(BOX_L + BOX_W + WT, BOX_T, CW - BOX_L - BOX_W - WT, BOX_H + WT + 10);
+
+    // ── Drop guide ────────────────────────────────────────────────────────────
+    if (held && canDrop && !dead) {
+        const gx = held.position.x;
+        ctx.save();
+        ctx.strokeStyle = 'rgba(255,255,255,0.18)';
+        ctx.lineWidth = 1.5;
+        ctx.setLineDash([4, 5]);
+        ctx.beginPath();
+        ctx.moveTo(gx, PREV_Y + FRUITS[curIdx].r + 4);
+        ctx.lineTo(gx, BOX_T + BOX_H);
+        ctx.stroke();
+        ctx.restore();
+    }
+
+    // ── Merge flash effects ───────────────────────────────────────────────────
+    for (let i = effects.length - 1; i >= 0; i--) {
+        const e = effects[i];
+        e.r     += 3.5;
+        e.alpha -= 0.055;
+        if (e.alpha <= 0) { effects.splice(i, 1); continue; }
+        ctx.beginPath();
+        ctx.arc(e.x, e.y, e.r, 0, Math.PI * 2);
+        ctx.strokeStyle = `rgba(253,224,71,${e.alpha.toFixed(2)})`;
+        ctx.lineWidth   = 3;
+        ctx.stroke();
+
+        // inner ring
+        ctx.beginPath();
+        ctx.arc(e.x, e.y, e.r * 0.5, 0, Math.PI * 2);
+        ctx.strokeStyle = `rgba(255,255,255,${(e.alpha * 0.5).toFixed(2)})`;
+        ctx.lineWidth = 2;
+        ctx.stroke();
+    }
+
+    // ── Fruit name under held fruit ───────────────────────────────────────────
+    if (held && canDrop && !dead) {
+        const fr = FRUITS[curIdx];
+        ctx.textAlign = 'center';
+        ctx.fillStyle = 'rgba(148,163,184,0.8)';
+        ctx.font = '12px Arial';
+        ctx.fillText(fr.name + ' → ' + (curIdx < FRUITS.length - 1 ? FRUITS[curIdx + 1].name : '✓'), held.position.x, PREV_Y - fr.r - 8);
+    }
+}
+
+// ─── Drawing helpers ──────────────────────────────────────────────────────────
+function drawFruitBody(b) {
+    drawFruitAt(b.fruitIdx, b.position.x, b.position.y, 1, b.angle);
+}
+
+function drawFruitAt(idx, x, y, scale, angle) {
+    const f = FRUITS[idx];
+    const r = f.r * scale;
+
+    ctx.save();
+    ctx.translate(x, y);
+
+    // drop shadow
+    ctx.beginPath();
+    ctx.arc(r * 0.09, r * 0.12, r * 0.92, 0, Math.PI * 2);
+    ctx.fillStyle = 'rgba(0,0,0,0.25)';
+    ctx.fill();
+
+    if (angle) ctx.rotate(angle);
+
+    // base circle
+    ctx.beginPath();
+    ctx.arc(0, 0, r, 0, Math.PI * 2);
+    ctx.fillStyle = f.color;
+    ctx.fill();
+
+    // radial sheen
+    const g = ctx.createRadialGradient(-r * 0.3, -r * 0.32, r * 0.05, 0, 0, r);
+    g.addColorStop(0,    'rgba(255,255,255,0.55)');
+    g.addColorStop(0.35, 'rgba(255,255,255,0.05)');
+    g.addColorStop(1,    'rgba(0,0,0,0.2)');
+    ctx.beginPath();
+    ctx.arc(0, 0, r, 0, Math.PI * 2);
+    ctx.fillStyle = g;
+    ctx.fill();
+
+    // highlight ring
+    ctx.beginPath();
+    ctx.arc(-r * 0.25, -r * 0.25, r * 0.22, 0, Math.PI * 2);
+    ctx.fillStyle = 'rgba(255,255,255,0.28)';
+    ctx.fill();
+
+    // rim
+    ctx.beginPath();
+    ctx.arc(0, 0, r, 0, Math.PI * 2);
+    ctx.strokeStyle = 'rgba(0,0,0,0.3)';
+    ctx.lineWidth = 1.5 * scale;
+    ctx.stroke();
+
+    // emoji (cancel rotation so it stays upright)
+    if (angle) ctx.rotate(-angle);
+    if (r > 9) {
+        ctx.font = `${Math.round(r * 1.1)}px Arial`;
+        ctx.textAlign    = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(f.emoji, 0, 1);
+    }
+
+    ctx.restore();
+}
+
+function drawRoundRect(x, y, w, h, radii) {
+    const [tl, tr, br, bl] = radii;
+    ctx.beginPath();
+    ctx.moveTo(x + tl, y);
+    ctx.lineTo(x + w - tr, y);
+    ctx.arcTo(x + w, y,     x + w, y + tr, tr);
+    ctx.lineTo(x + w, y + h - br);
+    ctx.arcTo(x + w, y + h, x + w - br, y + h, br);
+    ctx.lineTo(x + bl, y + h);
+    ctx.arcTo(x, y + h,   x, y + h - bl, bl);
+    ctx.lineTo(x, y + tl);
+    ctx.arcTo(x, y,       x + tl, y, tl);
+    ctx.closePath();
+    ctx.fill();
+}
+
+// ─── Input handling ───────────────────────────────────────────────────────────
+function setRawX(rawX) {
+    const rect = canvas.getBoundingClientRect();
+    mouseX = rawX * (CW / rect.width);
+    moveHeld();
+}
+
+canvas.addEventListener('mousemove', e => {
+    setRawX(e.clientX - canvas.getBoundingClientRect().left);
+});
+
+canvas.addEventListener('click', () => drop());
+
+canvas.addEventListener('touchmove', e => {
+    e.preventDefault();
+    setRawX(e.touches[0].clientX - canvas.getBoundingClientRect().left);
+}, { passive: false });
+
+canvas.addEventListener('touchend', e => {
+    e.preventDefault();
+    drop();
+}, { passive: false });
+
+document.addEventListener('keydown', e => {
+    const step = 8;
+    switch (e.key) {
+        case 'ArrowLeft':
+        case 'a': case 'A':
+            mouseX = Math.max(BOX_L, mouseX - step);
+            moveHeld();
+            break;
+        case 'ArrowRight':
+        case 'd': case 'D':
+            mouseX = Math.min(BOX_L + BOX_W, mouseX + step);
+            moveHeld();
+            break;
+        case ' ':
+        case 'ArrowDown':
+        case 's': case 'S':
+            e.preventDefault();
+            drop();
+            break;
+    }
+});
+
+// ─── Start ────────────────────────────────────────────────────────────────────
+initGame();
+</script>
+</body>
+</html>
